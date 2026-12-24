@@ -13,7 +13,7 @@
 struct disk {
 	struct disk *next;
 	virtio v; // (our id for the disk is devmgr's: v.id)
-	bool ready;
+	bool ready, writable;
 	u64 sectors;
 	virtio_queue queue;
 	struct shared *shared; // the memory that the device can use too
@@ -21,6 +21,8 @@ struct disk {
 };
 
 bool disk_init(struct disk *d); // (once v is ready)
-bool disk_read(struct disk *d, u64 sector, u32 count, void *to); // (up to VFS_DISK_READ_MAX)
+// (up to VFS_DISK_READ_MAX)
+bool disk_read(struct disk *d, u64 sector, u32 count, void *to);
+bool disk_write(struct disk *d, u64 sector, u32 count, const void *from);
 
 #endif

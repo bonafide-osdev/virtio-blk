@@ -20,6 +20,8 @@ union packet {
 	devmgr_device_get_info info;
 	devmgr_driver_engine_connect engine;
 	vfs_disk_read read;
+	vfs_disk_write write;
+	char data[sizeof(vfs_disk_write) + VFS_DISK_READ_MAX];
 	vfs_disk_fs_driver fs;
 };
 
@@ -41,7 +43,7 @@ static void tell_vfs(const struct disk *d){
 		.block_size = SECTOR,
 		.blocks = d->sectors,
 		.readable = true,
-		.writable = false, // (not yet)
+		.writable = d->writable,
 	};
 	if(!ipc_reply(vfs, (void *)&vdr, sizeof(vdr), NULL, 0)){
 		printf("VIRTIO-BLK: couldn't talk to VFS\n");
@@ -79,6 +81,11 @@ static void got_info(const devmgr_device_get_info *ddgi){
 	}
 }
 
+// Does a disk have all of these ?
+static bool has_blocks(const struct disk *d, u64 block, u32 count){
+	return d != NULL && d->ready && block < d->sectors && count <= d->sectors - block;
+}
+
 static void read_blocks(cap_id from, const vfs_disk_read *vdr){
 	static union {
 		vfs_disk_read_reply reply;
@@ -86,8 +93,7 @@ static void read_blocks(cap_id from, const vfs_disk_read *vdr){
 	} r;
 	struct disk *d = find(vdr->localid);
 	u32 count = vdr->count;
-	if(d == NULL || !d->ready || count > VFS_DISK_READ_MAX / SECTOR || vdr->block >= d->sectors
-	   || count > d->sectors - vdr->block || !disk_read(d, vdr->block, count, r.reply.data)){
+	if(!has_blocks(d, vdr->block, count) || !disk_read(d, vdr->block, count, r.reply.data)){
 		count = 0;
 	}
 	const size_t size = sizeof(r.reply) + count * SECTOR;
@@ -98,6 +104,26 @@ static void read_blocks(cap_id from, const vfs_disk_read *vdr){
 	if(!ipc_reply(from, &r, size, NULL, 0)){
 		printf("VIRTIO-BLK: couldn't answer a read\n");
 	}
+}
+
+static void write_blocks(cap_id from, const vfs_disk_write *vdw){
+	struct disk *d = find(vdw->localid);
+	const bool ok = has_blocks(d, vdw->block, vdw->count) && disk_write(d, vdw->block, vdw->count, vdw->data);
+	const vfs_disk_read_reply reply = {
+		.header = { VFS_DISK_WRITE, sizeof(reply) - sizeof(vfs_packet) },
+		.localid = vdw->localid,
+		.uid = vdw->uid,
+		.count = ok ? vdw->count : 0,
+	};
+	if(!ipc_reply(from, (void *)&reply, sizeof(reply), NULL, 0)){
+		printf("VIRTIO-BLK: couldn't answer a write\n");
+	}
+}
+
+// Is it a write, with all of its data ?
+static bool is_write(const union packet *p, size_t size){
+	return size >= sizeof(p->write) && p->header.type == VFS_DISK_WRITE && p->write.count <= VFS_DISK_READ_MAX / SECTOR
+		&& size - sizeof(p->write) == (size_t)p->write.count * SECTOR;
 }
 
 int main(void){
@@ -124,6 +150,8 @@ int main(void){
 			engine_connected(p.engine.cap);
 		}else if(!devmgr && size == sizeof(p.read) && p.header.type == VFS_DISK_READ){
 			read_blocks(from, &p.read);
+		}else if(!devmgr && is_write(&p, size)){
+			write_blocks(from, &p.write);
 		}else if(!devmgr && size == sizeof(p.fs) && p.header.type == VFS_DISK_FS_DRIVER){
 			printf("VIRTIO-BLK: an FS driver has disk %u\n", (unsigned)p.fs.localid);
 		}else{

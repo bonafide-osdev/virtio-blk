@@ -12,7 +12,12 @@
 
 #include "disk.h"
 
+#define FEATURE_READ_ONLY (1ULL << 5)
+
+// (We don't ask for the feature that has a request to flush what's been written, and without it
+// anything that's been written is safe once the request is done)
 #define REQUEST_READ 0
+#define REQUEST_WRITE 1
 #define STATUS_OK 0
 
 struct shared {
@@ -26,9 +31,11 @@ struct shared {
 };
 
 bool disk_init(struct disk *d){
-	if(virtio_reset(&d->v, 0) == 0 || d->v.config_length < sizeof(u64)){
+	const u64 features = virtio_reset(&d->v, FEATURE_READ_ONLY);
+	if(features == 0 || d->v.config_length < sizeof(u64)){
 		return false;
 	}
+	d->writable = !(features & FEATURE_READ_ONLY);
 	d->shared = dma_alloc((sizeof(struct shared) + 4095) & ~(size_t)4095, &d->physical);
 	if(d->shared == NULL || !virtio_queue_make(&d->v, &d->queue, 0, 8)){
 		printf("VIRTIO-BLK: FAILURE getting memory for a disk\n");
@@ -37,22 +44,19 @@ bool disk_init(struct disk *d){
 	virtio_start(&d->v);
 	const volatile u32 *sectors = (const volatile u32 *)d->v.config; // (it's the first thing there)
 	d->sectors = sectors[0] | ((u64)sectors[1] << 32);
-	printf("VIRTIO-BLK: disk %u has %u KiB\n", (unsigned)d->v.id, (unsigned)(d->sectors / 2));
+	printf("VIRTIO-BLK: disk %u has %u KiB%s\n", (unsigned)d->v.id, (unsigned)(d->sectors / 2),
+		d->writable ? "" : ", and is read-only");
 	return true;
 }
 
-// (there's only ever one request)
-bool disk_read(struct disk *d, u64 sector, u32 count, void *to){
-	const u32 length = count * SECTOR;
-	if(count == 0 || length > sizeof(d->shared->data)){
-		return false;
-	}
-	d->shared->request.type = REQUEST_READ;
+// Read or write what's in the shared memory. (There's only ever one request)
+static bool request(struct disk *d, u32 type, u64 sector, u32 length){
+	d->shared->request.type = type;
 	d->shared->request.sector = sector;
 	d->shared->status = 0xFF;
 	const virtio_buffer buffers[] = {
 		{ d->physical + offsetof(struct shared, request), sizeof(d->shared->request), false },
-		{ d->physical + offsetof(struct shared, data), length, true },
+		{ d->physical + offsetof(struct shared, data), length, type == REQUEST_READ },
 		{ d->physical + offsetof(struct shared, status), sizeof(d->shared->status), true },
 	};
 	if(virtio_queue_add(&d->queue, buffers, 3) < 0){
@@ -69,9 +73,28 @@ bool disk_read(struct disk *d, u64 sector, u32 count, void *to){
 	}
 	virtio_interrupted(&d->v); // (so that it isn't still asking for one)
 	if(*(volatile u8 *)&d->shared->status != STATUS_OK){
-		printf("VIRTIO-BLK: couldn't read sector %u of disk %u\n", (unsigned)sector, (unsigned)d->v.id);
+		printf("VIRTIO-BLK: couldn't %s sector %u of disk %u\n", (type == REQUEST_READ) ? "read" : "write", (unsigned)sector, (unsigned)d->v.id);
 		return false;
 	}
-	memcpy(to, d->shared->data, length);
 	return true;
+}
+
+static bool is_length_ok(const struct disk *d, u32 count){
+	return count > 0 && count <= sizeof(d->shared->data) / SECTOR;
+}
+
+bool disk_read(struct disk *d, u64 sector, u32 count, void *to){
+	if(!is_length_ok(d, count) || !request(d, REQUEST_READ, sector, count * SECTOR)){
+		return false;
+	}
+	memcpy(to, d->shared->data, count * SECTOR);
+	return true;
+}
+
+bool disk_write(struct disk *d, u64 sector, u32 count, const void *from){
+	if(!d->writable || !is_length_ok(d, count)){
+		return false;
+	}
+	memcpy(d->shared->data, from, count * SECTOR);
+	return request(d, REQUEST_WRITE, sector, count * SECTOR);
 }
