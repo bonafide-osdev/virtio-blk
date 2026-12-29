@@ -1,7 +1,7 @@
 //              ---- main.c ----
 // this source code (making up part of the virtio-blk driver)
-// is copyright 2008 ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 // Disks that a virtual machine has (qemu's -drive if=virtio)
 
